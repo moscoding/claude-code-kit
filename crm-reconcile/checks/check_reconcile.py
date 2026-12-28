@@ -1,11 +1,12 @@
 """Проверка практики «Сверка выгрузок CRM».
 
 Запуск из папки launch-kit:
-    python3 ../claude-code-kit/crm-reconcile/checks/check_reconcile.py
+    python3 ../claude-code-kit/crm-reconcile/checks/check_reconcile.py --docker
+    # --local только для своего проверенного кода, без изоляции.
 
 Критерии:
 1. inputs/crm-leads-sept.csv и inputs/crm-leads-oct.xlsx совпадают с набором (sha256);
-2. есть scripts/reconcile.py;
+2. scripts/reconcile.py собирает две книги в чистых копиях, в том числе при смене статуса;
 3. outputs/reconcile.xlsx открывается как книга .xlsx;
 4. в книге листы «Сводка», «Расхождения», «Сентябрь», «Октябрь»;
 5. на «Расхождениях» есть колонки lead_id и тип;
@@ -21,7 +22,10 @@
 Книгу .xlsx проверка читает как zip с XML и пересчитывает формулы
 маленьким вычислителем. Только стандартная библиотека. Эталон не печатается.
 """
+import csv
+import io
 import hashlib
+import math
 import json
 import re
 import sys
@@ -32,6 +36,8 @@ from pathlib import Path
 KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT.parent / "kitlib"))
 from check import Check, Result, Stop  # noqa: E402
+
+from replay import checked_bytes, replay, ReplayError  # noqa: E402
 
 PROJECT = Path.cwd()
 EXPECTED = json.loads((KIT / "checks" / "expected" / "reconcile.json").read_text(encoding="utf-8"))
@@ -92,6 +98,9 @@ def text_of(node):
 class Book:
     def __init__(self, path):
         self.z = zipfile.ZipFile(path)
+        if sum(x.file_size for x in self.z.infolist()) > 32*1024*1024:
+            self.z.close()
+            raise ValueError("Книга превышает размер учебного примера.")
         names = set(self.z.namelist())
         self.shared = []
         if "xl/sharedStrings.xml" in names:
@@ -105,6 +114,7 @@ class Book:
             t = target[s.get("{%s}id" % R)]
             t = t.lstrip("/") if t.startswith("/") else "xl/" + t
             self.sheets[s.get("name")] = self.read_sheet(t)
+        self.z.close()
 
     def read_sheet(self, part):
         cells = {}
@@ -446,11 +456,88 @@ def _():
                         "очищенные данные скрипт пишет в outputs/."])
 
 
+def probe_inputs():
+    # Только учебные файлы. У L-0001 одинаковый статус в обоих месяцах.
+    files = {"inputs/" + name: checked_bytes(PROJECT, "inputs/" + name)
+             for name in EXPECTED["sha256"]}
+    for name, digest in EXPECTED["sha256"].items():
+        if hashlib.sha256(files["inputs/" + name]).hexdigest() != digest:
+            raise ReplayError("Для повтора нужны исходные выгрузки из набора.")
+    yield files, False
+    src = "inputs/crm-leads-sept.csv"
+    data = files[src].decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(data))
+    rows = list(reader)
+    row = next(r for r in rows if r["lead_id"] == "L-0001")
+    row["status"] = "won"
+    out = io.StringIO(newline="")
+    writer = csv.DictWriter(out, fieldnames=reader.fieldnames, lineterminator="\r\n" if "\r\n" in data else "\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    yield {**files, src: out.getvalue().encode("utf-8")}, True
+
+
+def assert_generated(output, changed):
+    # Проверяем заново построенную книгу тем же вычислителем, что и сданную.
+    # Кэш принадлежит только этой книге и не влияет на последующие критерии.
+    original = state.copy()
+    state.clear()
+    try:
+        try:
+            b = Book(io.BytesIO(output))
+        except (ValueError, KeyError, ET.ParseError, zipfile.BadZipFile, AttributeError) as exc:
+            raise ReplayError("Не удалось открыть повторно собранный XLSX.") from exc
+        if set(SHEETS) - b.sheets.keys():
+            raise ReplayError("В собранной книге нет одного из четырёх листов.")
+        state["book"] = b
+        _, _, by_type = diff_rows()
+        if set(by_type) != {norm(t) for t in TYPES.values()}:
+            raise ReplayError("Проверьте заголовки и типы на листе «Расхождения».")
+        for key, title in TYPES.items():
+            wanted = list(EXPECTED["ids"][key])
+            if changed and key == "status_changed":
+                wanted.append("L-0001")
+            if sorted(by_type[norm(title)]) != sorted(wanted):
+                raise ReplayError(f"Проверьте строки типа «{title}» в новой книге.")
+        labels, consts, values = summary()
+        if consts or set(values) != set(LABELS):
+            raise ReplayError("Для всех показателей сводки нужны подписи и формулы со ссылками.")
+        for key, value in values.items():
+            if key == "check":
+                formula = b.sheets["Сводка"][(2, labels[LABELS[key]])]["formula"]
+                if not re.search(r"\bIF\s*\(", formula.upper()) or norm(value) not in ("сходится", "true"):
+                    raise ReplayError("Проверьте формулу IF в новой книге.")
+                continue
+            target = EXPECTED[key] + int(changed and key == "status_changed")
+            if not isinstance(value, float) or not math.isfinite(value) or abs(value - target) > TOLERANCE:
+                raise ReplayError("Пересчитайте «%s». Используйте формулы из задания." % LABELS[key])
+        # Надпись в сводке не заменяет изменившееся значение в самой строке.
+        for title in ("Сентябрь", "Октябрь"):
+            sheet = b.sheets[title]
+            header = {norm(cell["value"]): c for (c, r), cell in sheet.items() if r == 1}
+            expected_status = "won" if changed and title == "Сентябрь" else "lost"
+            rows = [r for (c, r), cell in sheet.items() if c == header.get("lead_id")
+                    and cell["value"] == "L-0001"]
+            if len(rows) != 1 or norm(sheet.get((header.get("status"), rows[0]), {}).get("value")) != expected_status:
+                raise ReplayError(f"Проверьте строку L-0001 на листе «{title}».")
+    finally:
+        state.clear()
+        state.update(original)
+
+
 @check.criterion("script")
 def _():
-    ok = (PROJECT / "scripts" / "reconcile.py").is_file()
-    return Result(ok, pass_="Есть scripts/reconcile.py", fail="Нет scripts/reconcile.py",
-                  hint="сверку делает скрипт: попросите Claude сохранить его в scripts/reconcile.py.")
+    stage = "Первая сборка"
+    try:
+        for inputs, changed in probe_inputs():
+            if changed:
+                stage = "Повтор со сменой статуса"
+            output = replay(PROJECT, "scripts/reconcile.py", inputs, BOOK_PATH)
+            assert_generated(output, changed)
+    except (ReplayError, OSError) as exc:
+        return Result(False, fail=f"{stage} не подтверждена" if stage == "Первая сборка" else
+                      "Не подтверждён повтор со сменой статуса", hint=str(exc))
+    return Result(True, pass_="Две сборки с нуля. Статус, расхождения и сводка проверены, исходные файлы сохранены")
 
 
 @check.criterion("book")

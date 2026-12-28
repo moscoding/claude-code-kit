@@ -1,6 +1,7 @@
 """Проверка стартовых папок start/NN: пути из уроков, скрипты, тесты, пересборка страницы.
 
 Запуск из корня набора: python3 start/verify.py
+Для локальных коммитов нужны заданные в Git имя и адрес.
 Каждая папка копируется во временный launch-kit рядом с набором, там создаётся
 репозиторий и запускаются скрипты, тесты и проверки набора. Сам набор не меняется.
 """
@@ -115,10 +116,48 @@ def in_copy(nn):
     work = tmp / "launch-kit"
     shutil.copytree(START / nn, work)
     (tmp / "claude-code-kit").symlink_to(KIT)
-    for cmd in (["git", "init", "-q", "-b", "main"], ["git", "add", "-A"],
-                ["git", "-c", "user.name=moscoding", "-c", "user.email=yo@moscoding.ru", "commit", "-qm", f"Старт модуля {int(nn)}"]):
-        run(cmd, work)
+    # Используем настройки пользователя. Подмена имени при сборке копии для
+    # другой школы меняла автора и могла привести к отказу Git при коммите.
+    try:
+        for cmd in (["git", "init", "-q", "-b", "main"], ["git", "add", "-A"],
+                    ["git", "var", "GIT_AUTHOR_IDENT"], ["git", "var", "GIT_COMMITTER_IDENT"],
+                    ["git", "commit", "-qm", f"Старт модуля {int(nn)}"]):
+            if run(cmd, work, expect_ok=False).returncode:
+                raise RuntimeError(f"start/{nn}: не удалось выполнить git {cmd[1]}. Проверьте имя и адрес в настройках Git.")
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     return tmp, work
+
+
+def check_stale_status(work):
+    """Только временная копия. Сохраняем исходную страницу и таблицу."""
+    tasks, page = work / "inputs/tasks.csv", work / "outputs/status.html"
+    raw, old = tasks.read_bytes(), page.read_bytes()
+    check = [sys.executable, ".claude/skills/weekly-status/scripts/check_status.py"]
+    try:
+        cases = [
+            ("готово", "14", "Готово"),
+            ("не начато", "15", "В работе"),
+        ]
+        for status, day, heading in cases:
+            before = "Никита,2026-05-14,не начато,"
+            after = f"Никита,2026-05-{day},{status},"
+            tasks.write_bytes(raw.replace(before.encode(), after.encode()))
+            page.write_bytes(old)
+            failed = run(check, work, expect_ok=False)
+            ok(failed.returncode == 1 and heading in failed.stdout and
+               "CSV с рекламными каналами" in failed.stdout,
+               f"Старая страница с шестью задачами отклонена, нужен раздел «{heading}»")
+            run([sys.executable, "scripts/build_status.py"], work)
+            built = page.read_bytes()
+            ok(run(check, work).returncode == 0 and built != old,
+               f"После сборки подтверждён раздел «{heading}»")
+            page.write_bytes(built.replace("Никита".encode(), "Саша".encode(), 1))
+            ok(run(check, work, expect_ok=False).returncode == 1, "Ошибка в назначении исполнителя замечена")
+    finally:
+        tasks.write_bytes(raw)
+        page.write_bytes(old)
 
 
 def check_scripts(nn):
@@ -170,11 +209,12 @@ def check_scripts(nn):
         if ".claude/skills/weekly-status/scripts/check_status.py" in have:
             res = run([sys.executable, ".claude/skills/weekly-status/scripts/check_status.py"], work)
             ok(res.returncode == 0 and res.stdout.startswith("OK"), f"start/{nn}: check_status.py — {res.stdout.strip()}")
+            check_stale_status(work)
         st = run(["git", "status", "--short", "--ignored"], work).stdout.strip()
         ok(all(l.startswith("!!") for l in st.splitlines()), f"start/{nn}: тесты не оставили неигнорируемых файлов")
         # контрольные скрипты набора по практикам, чьи результаты лежат в старте
         if "scripts/reconcile.py" in have:
-            res = run([sys.executable, "../claude-code-kit/crm-reconcile/checks/check_reconcile.py"], work, expect_ok=False)
+            res = run([sys.executable, "../claude-code-kit/crm-reconcile/checks/check_reconcile.py", "--local"], work, expect_ok=False)
             ok(res.returncode == 0, f"start/{nn}: check_reconcile.py — {res.stdout.strip().splitlines()[-1]}")
         if "scripts/build_status.py" in have:
             res = run([sys.executable, "../claude-code-kit/channels-report/checks/check_channels.py"], work, expect_ok=False)

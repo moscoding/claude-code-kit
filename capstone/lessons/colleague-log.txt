@@ -1,4 +1,4 @@
-Кэпстоун коллеги: история ветки main репозитория followup-kit.
+Итоговый проект коллеги. История ветки main репозитория followup-kit.
 Команда: git log main --reverse --name-status --format="%h %s"
 A — файл добавлен, M — изменён. У merge-коммита список файлов не выводится.
 
@@ -26,10 +26,11 @@ M	inputs/notes-hard.md
 b08d3f1 Спорное место: баннеры
 A	outputs/followup-hard.md
 A	outputs/review.md
-4e7a9c6 Скил /followup
+4e7a9c6 Навык /followup
 A	.claude/skills/followup/SKILL.md
-d2c5b18 Хэндоф
+d2c5b18 Передача проекта
 A	handoff.md
+A	work/forecast.md
 M	outputs/review.md
 6f1e0ab Малый повтор
 A	outputs/repeat.md

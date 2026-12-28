@@ -1,269 +1,244 @@
-#!/usr/bin/env python3
-"""claude-code-kit · ab-test · проверка практики «Решение по A/B-тесту первого экрана».
-
-Запуск из папки launch-kit:
-    python3 ../claude-code-kit/ab-test/checks/check_ab.py
-
-Проверка пересчитывает конверсии по копии данных из набора, ищет числа в
-outputs/ab-decision.md и сверяет решение с эталоном. Эталон не печатается.
-Только стандартная библиотека, Python 3.9+.
-"""
-from __future__ import annotations
-
+"""Проверка двух решений по эксперименту. Запуск из launch-kit, см. ab-test/README.md."""
 import csv
 import hashlib
 import json
+import io
 import math
+from pathlib import Path
 import re
 import sys
-from collections import defaultdict
-from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT.parent / "kitlib"))
 from check import Check, Result, Stop  # noqa: E402
+from replay import checked_bytes, replay, ReplayError  # noqa: E402
 
-PROJECT = Path.cwd()
-DATA = Path("inputs/ab-first-screen.csv")
-PLAN = Path("inputs/ab-plan.md")
-DECISION = Path("outputs/ab-decision.md")
-SALT = "claude-code-kit/ab-test:"
-OPTIONS = {
-    "внедрить b": "внедрить B",
-    "оставить a": "оставить A",
-    "перезапустить тест": "перезапустить тест",
-}
-CONSTANTS = [0, 1, 5, 10, 20, 50, 80, 90, 95, 99, 100]
-
-check = Check("Проверка практики «Решение по A/B-тесту первого экрана»")
-state: dict = {}
+ROOT = Path.cwd()
+SCRIPT = "scripts/ab_check.py"
+OUTPUT = "outputs/ab-counts.csv"
+DECISION = "outputs/ab-decision.md"
+JUNE = "--june" in sys.argv
+DATA = ["inputs/ab-first-screen.csv"] if JUNE else ["inputs/ab-first-screen.csv", "inputs/ab-july.csv"]
+FILES = DATA + ["inputs/ab-plan.md"]
+TRIALS = [("июнь", "june")] if JUNE else [("июнь", "june"), ("июль", "july")]
+HEAD = ["trial", "period", "device", "variant", "visits", "leads"]
+check = Check("Проверка решения по июню" if JUNE else "Проверка двух решений по A/B-тесту")
+state = {}
 
 
-# --- пересчёт -----------------------------------------------------------------
-
-def load_rows() -> list[dict]:
-    with open(KIT / DATA, encoding="utf-8", newline="") as f:
-        return list(csv.DictReader(f))
+def records(data):
+    return list(csv.DictReader(io.StringIO(data.decode("utf-8-sig"))))
 
 
-def tally(rows: list[dict]) -> dict:
-    """{срез: {вариант: [визиты, заявки]}} для срезов, которые бывают в решении."""
-    t: dict = defaultdict(lambda: defaultdict(lambda: [0, 0]))
-    for r in rows:
-        day = int(r["date"][-2:])
-        period = "d1-2" if day <= 2 else "d3-14"
-        week = "w1" if day <= 7 else "w2"
-        keys = [
-            ("all",), ("device", r["device"]), ("channel", r["channel"]), ("day", day),
-            ("period", period), ("week", week), ("device-period", r["device"], period),
-        ]
-        for k in keys:
-            cell = t[k][r["variant"]]
-            cell[0] += 1
-            cell[1] += int(r["converted"])
-    return t
+def tally(inputs):
+    """Пересчитываем по визитам. В остановленном опыте не читаем конверсии."""
+    counts = {}
+    stats = {}
+    for (_, trial), filename, month in zip(TRIALS, DATA, (6, 7)):
+        rows = records(inputs[filename])
+        n = len(rows)
+        na = sum(r["variant"] == "A" for r in rows)
+        nb = n - na
+        chi2 = (na - nb) ** 2 / n
+        p = math.erfc(math.sqrt(chi2 / 2))
+        dates = {r["date"] for r in rows}
+        if dates != {f"2026-{month:02d}-{i:02d}" for i in range(1, 15)} or len({r["visit_id"] for r in rows}) != n:
+            raise ValueError("Учебные даты или номера визитов изменились.")
+        stats[trial] = (len(dates), na, nb, chi2, p)
+        if p < .001:
+            for v, visits in [("A", na), ("B", nb)]:
+                counts[trial, "all", "all", v] = (visits, None)
+            continue
+        for row in rows:
+            period = "d1-2" if int(row["date"][-2:]) <= 2 else "d3-14"
+            for when, dev in (("all", "all"), (period, row["device"])):
+                key = trial, when, dev, row["variant"]
+                visits, leads = counts.get(key, (0, 0))
+                counts[key] = visits+1, leads+int(row["converted"])
+    return stats, counts
 
 
-def allowed_percents(t: dict) -> list[float]:
-    """Проценты, которые честно получаются из данных: конверсии, доли, разницы и приросты."""
-    vals: list[float] = list(map(float, CONSTANTS))
-    total_n = sum(v[0] for v in t[("all",)].values())
-    for key, by_var in t.items():
-        a, b = by_var["A"], by_var["B"]
-        n, c = a[0] + b[0], a[1] + b[1]
-        pa, pb = a[1] / a[0], b[1] / b[0]
-        vals += [100 * pa, 100 * pb]                      # конверсия каждого варианта
-        if key[0] == "day":
-            continue                                       # по дням — только конверсии
-        vals.append(100 * c / n)                          # конверсия среза в целом
-        vals += [100 * abs(pb - pa), 100 * abs(pb / pa - 1), 100 * abs(pa / pb - 1)]
-        ra, rb = round(100 * pa, 1), round(100 * pb, 1)   # прирост, посчитанный по округлённым долям
-        vals += [abs(rb - ra), 100 * abs(rb / ra - 1), 100 * abs(ra / rb - 1)]
-        if key[0] in ("all", "device"):
-            vals += [100 * a[0] / n, 100 * b[0] / n, 100 * n / total_n]          # доли визитов
-            vals += [100 * abs(b[0] / a[0] - 1), 100 * abs(a[0] / b[0] - 1)]     # нехватка визитов
-            se = math.sqrt(pa * (1 - pa) / a[0] + pb * (1 - pb) / b[0])
-            vals += [100 * abs(pb - pa - 1.96 * se), 100 * abs(pb - pa + 1.96 * se), 100 * 1.96 * se]
-    for var in ("A", "B"):                                # состав варианта по устройствам
-        nv = t[("all",)][var][0]
-        vals += [100 * t[("device", dev)][var][0] / nv for dev in ("mobile", "desktop")]
-    return vals
+def changed(inputs):
+    other = dict(inputs)
+    for filename in DATA:
+        rows = records(inputs[filename])
+        if filename == FILES[0]:
+            next(r for r in rows if r["variant"] == "A")["variant"] = "B"
+        else:
+            # Меняем и состав среза, и число заявок. Периоды проверяются с датами.
+            r = next(r for r in rows if r["date"].endswith("-01") and r["device"] == "mobile"
+                     and r["converted"] == "0")
+            r.update(date="2026-07-08", device="desktop", converted="1")
+        out = io.StringIO(newline="")
+        w = csv.DictWriter(out, list(rows[0]), lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+        other[filename] = out.getvalue().encode()
+    return other
 
 
-# --- разбор решения -------------------------------------------------------------
-
-DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}\.\d{1,2}\.\d{2,4}\b")
-PCT_RE = re.compile(r"(?<![\w.,])[+\-−–]?\s?(\d+(?:[.,]\d+)?)\s?%")
-PP_RE = re.compile(r"(?<![\w.,])[+\-−–]?\s?(\d+(?:[.,]\d+)?)\s?п\.\s?п\.")
-DECISION_RE = re.compile(r"^[\s>*_#\-]*решение[\s*_]*:\s*(.+)$", re.I)
-
-
-def tolerance(token: str) -> float:
-    token = token.replace(",", ".")
-    decimals = len(token.split(".")[1]) if "." in token else 0
-    return 0.5 * 10 ** (-decimals) + 1e-6
-
-
-def matches(token: str, targets: list[float]) -> bool:
-    value = float(token.replace(",", "."))
-    tol = tolerance(token)
-    return any(abs(value - t) <= tol for t in targets)
-
-
-def normalize_decision(raw: str) -> str | None:
-    text = raw.strip().lower().replace("ё", "е")
-    text = re.sub(r"[*_`«»\"']", "", text)
-    text = re.split(r"[.;:,(—–]| - ", text)[0].strip()
-    text = re.sub(r"\s+", " ", text)
-    text = re.sub(r"\b([вb])$", "b", text) if text.startswith("внедрить") else text
-    text = re.sub(r"\b([аa])$", "a", text) if text.startswith("оставить") else text
-    text = text.replace("внедрить в", "внедрить b").replace("оставить а", "оставить a")
-    return OPTIONS.get(text)
+def compare(raw, expected):
+    try:
+        table = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")))
+        if table.fieldnames != HEAD:
+            return "Проверьте заголовок ab-counts.csv по README."
+        found = {}
+        for r in table:
+            if None in r or None in r.values():
+                return "В строке ab-counts.csv неверное число полей."
+            key = tuple(r[k].strip() for k in HEAD[:4])
+            if key in found or key not in expected:
+                return "Есть повтор или лишняя комбинация периода, устройства и варианта."
+            value = (int(r["visits"]), int(r["leads"]) if r["leads"].strip() else None)
+            if value != expected[key]:
+                return "Сверьте визиты и заявки в строке " + ", ".join(key) + "."
+            found[key] = value
+        if set(found) != set(expected):
+            return "В расчёте нет всех требуемых строк. Сверьте ключи по README."
+    except (ValueError, csv.Error):
+        return "Проверьте кодировку UTF-8 и целые счётчики в CSV."
+    return ""
 
 
-def decision_text() -> str:
-    return state["text"]
+def july_interval(counts):
+    na, ca = counts["july", "all", "all", "A"]
+    nb, cb = counts["july", "all", "all", "B"]
+    a, b = ca/na, cb/nb
+    change = 100*(b-a)
+    half = 196 * math.sqrt(a*(1-a)/na + b*(1-b)/nb)
+    return change, change-half, change+half
+
+
+def fields(text):
+    result = {}
+    for line in text.splitlines():
+        key, colon, value = line.partition(":")
+        if not colon:
+            continue
+        label = key.strip(" #*\t").casefold()
+        if label in result:
+            raise ValueError(f"Две строки «{label}». Оставьте одно решение для каждого опыта.")
+        result[label] = value.strip().casefold().replace("ё", "е")
+    return result
 
 
 @check.before
-def _prepare():
-    if not (PROJECT / "inputs").is_dir():
-        raise Stop("Не найдена папка inputs/. Запустите проверку из папки launch-kit.")
-    if not (PROJECT / DATA).exists():
-        raise Stop(f"Нет файла {DATA}. Скопируйте его из ../claude-code-kit/ab-test/inputs/ и запустите проверку снова.")
-    if not (PROJECT / DECISION).exists():
-        raise Stop(f"Нет файла {DECISION}. Запишите решение по шагу 5 практики и запустите проверку снова.")
-    state["text"] = (PROJECT / DECISION).read_text(encoding="utf-8")
-    state["tally"] = tally(load_rows())
-    state["allowed"] = allowed_percents(state["tally"])
-    clean = DATE_RE.sub(" ", state["text"])
-    state["pcts"] = PCT_RE.findall(clean)
-    state["pps"] = PP_RE.findall(clean)
+def prepare():
+    try:
+        state["files"] = {name: checked_bytes(KIT, name) for name in FILES}
+        state["stats"], state["counts"] = tally(state["files"])
+        state["fields"] = fields(checked_bytes(ROOT, DECISION).decode("utf-8-sig"))
+    except (ReplayError, OSError, ValueError) as err:
+        raise Stop(str(err), "Проверьте папку launch-kit и формат решения по README.") from err
 
 
-def rate(key: tuple, var: str) -> float:
-    n, c = state["tally"][key][var]
-    return 100 * c / n
+@check.criterion("Исходники")
+def inputs():
+    try:
+        ok = all(checked_bytes(ROOT, p) == data for p, data in state["files"].items())
+    except (ReplayError, OSError):
+        ok = False
+    return Result(ok, pass_="Данные опыта и план сохранены", fail="Изменены или отсутствуют данные",
+                  hint="Нужны выгрузки для выбранного режима и план из текущей версии ab-test/inputs/.")
 
 
-def mentioned(value: float) -> bool:
-    """Число названо в решении: целое процентное значение засчитывается, только если совпадает до 0,05."""
-    return any(abs(float(tok.replace(",", ".")) - value) <= min(tolerance(tok), 0.051) for tok in state["pcts"])
+@check.criterion("Счётчики")
+def counts():
+    try:
+        msg = compare(checked_bytes(ROOT, OUTPUT), state["counts"])
+    except (ReplayError, OSError) as exc:
+        msg = str(exc)
+    return Result(not msg, pass_="Счётчики сопоставлены с группами по плану",
+                  fail="Не сходится таблица расчёта", hint=msg)
 
 
-@check.criterion("Исходные файлы не изменены")
-def _inputs():
-    changed = []
-    for rel in (DATA, PLAN):
-        mine = PROJECT / rel
-        if not mine.exists():
-            changed.append(f"{rel} (нет файла)")
-        elif mine.read_bytes() != (KIT / rel).read_bytes():
-            changed.append(str(rel))
-    return Result(not changed,
-                  pass_="Исходные файлы в inputs/ совпадают с набором",
-                  fail="Исходные файлы отличаются от набора: " + ", ".join(changed),
-                  hint="верните файлы из ../claude-code-kit/ab-test/inputs/: данные теста не правят, расчёт идёт по копии в памяти скрипта.")
+@check.criterion("Скрипт")
+def script():
+    for step, data in [("Исходные выгрузки", state["files"]), ("Новые визиты", changed(state["files"]))]:
+        try:
+            msg = compare(replay(ROOT, SCRIPT, data, OUTPUT), tally(data)[1])
+        except (OSError, ReplayError) as exc:
+            msg = str(exc)
+        if msg:
+            return Result(False, fail=f"{step}. Расчёт с нуля не подтверждён", hint=msg)
+    return Result(True, pass_="Скрипт повторил расчёт и отреагировал на изменение данных")
 
 
-@check.criterion("Расчёт сделан скриптом")
-def _script():
-    scripts = [p for p in (PROJECT / "scripts").glob("*.py")] if (PROJECT / "scripts").is_dir() else []
-    found = [p for p in scripts if "ab-first-screen.csv" in p.read_text(encoding="utf-8", errors="ignore")]
-    return Result(bool(found),
-                  pass_=f"Расчёт в скрипте: scripts/{found[0].name}" if found else None,
-                  fail="В scripts/ нет скрипта, который читает inputs/ab-first-screen.csv",
-                  hint="попросите Claude сохранить расчёт в scripts/ab_check.py и запускать его, а не считать в ответе.")
+def value(key):
+    return state["fields"].get(key, "")
 
 
-@check.criterion("Строка решения")
-def _decision_line():
-    found = [DECISION_RE.match(line) for line in decision_text().splitlines()]
-    lines = [m.group(1) for m in found if m]
-    if len(lines) != 1:
-        return Result(False, fail=f"Строк «Решение: …» в файле: {len(lines)}, нужна одна",
-                      hint="одна строка вида «Решение: внедрить B», «Решение: оставить A» или «Решение: перезапустить тест».")
-    value = normalize_decision(lines[0])
-    state["decision"] = value
-    return Result(value is not None,
-                  pass_=f"Решение записано: {value}",
-                  fail=f"Решение не из списка плана: «{lines[0].strip()}»",
-                  hint="план допускает три варианта: «внедрить B», «оставить A», «перезапустить тест».")
+def matches(key, numbers, tolerance=0):
+    try:
+        parts = [float(t.replace(",", ".").replace("−", "-")) for t in value(key).split()]
+        return len(parts) == len(numbers) and all(abs(x-y) <= tolerance for x,y in zip(parts, numbers))
+    except ValueError:
+        return False
 
 
-@check.criterion("Три довода с числами")
-def _arguments():
-    text = decision_text()
-    m = re.search(r"^#+[^\n]*довод[^\n]*\n(.*?)(?=^#|\Z)", text, flags=re.I | re.M | re.S)
-    body = m.group(1) if m else ""
-    items = [l for l in body.splitlines() if re.match(r"^\s*(\d+[.)]|[-*•])\s+", l)]
-    with_numbers = [l for l in items if re.search(r"\d", re.sub(r"^\s*\d+[.)]", "", l))]
-    ok = bool(m) and len(with_numbers) >= 3
-    return Result(ok,
-                  pass_=f"Доводов с числами: {len(with_numbers)}",
-                  fail="Нет раздела «Доводы» с тремя пунктами, в каждом из которых есть число" if not m
-                  else f"В разделе «Доводы» пунктов с числами: {len(with_numbers)}, нужно три",
-                  hint="раздел «## Доводы» и три пункта списка; в каждом — число из вывода скрипта.")
+@check.criterion("Распределение")
+def split():
+    for month, key in TRIALS:
+        days, a, b, chi2, p = state["stats"][key]
+        if not (matches(month.lower() + " визиты", (days, a, b)) and
+                matches(month.lower() + " хи", (chi2,), .00051)):
+            return Result(False, fail=month.capitalize() + ". Проверьте даты, размеры групп и хи-квадрат",
+                          hint="Запишите число дней, визиты A, затем B. Отдельно укажите хи-квадрат до тысячных.")
+    return Result(True, pass_="Число дней, размеры групп и хи-квадрат сверены для каждого опыта")
 
 
-@check.criterion("Распределение визитов проверено")
-def _split():
-    a, b = state["tally"][("all",)]["A"][0], state["tally"][("all",)]["B"][0]
-    digits = re.sub(r"(?<=\d)[   ](?=\d{3}\b)", "", decision_text())
-    counts = re.search(rf"(?<!\d){a}(?!\d)", digits) and re.search(rf"(?<!\d){b}(?!\d)", digits)
-    shares = mentioned(100 * a / (a + b)) and mentioned(100 * b / (a + b))
-    return Result(bool(counts or shares),
-                  pass_="Фактическое распределение визитов A и B в решении есть",
-                  fail="В решении нет фактического распределения визитов между A и B",
-                  hint="план требует проверить сплит до чтения результата: приведите число визитов каждого варианта или долю с одним знаком после запятой.")
+@check.criterion("Порог по плану")
+def threshold():
+    for month, key in TRIALS:
+        p = state["stats"][key][-1]
+        answer = value(month + " p").replace(" ", "").replace(",", ".").replace("≥", ">=")
+        if answer != ("<0.001" if p < .001 else ">=0.001"):
+            return Result(False, fail="Не подтверждено сравнение p с порогом",
+                          hint="Для каждого опыта укажите знак и порог из плана. Не округляйте p до нуля.")
+    return Result(True, pass_="Сравнение с порогом подтверждено")
 
 
-@check.criterion("Сегменты по устройствам")
-def _devices():
-    missing = [f"{dev} {var}" for dev in ("mobile", "desktop") for var in ("A", "B")
-               if not mentioned(rate(("device", dev), var))]
-    return Result(not missing,
-                  pass_="Конверсии A и B по мобильным и десктопу в решении есть",
-                  fail="Не найдены конверсии по устройствам: " + ", ".join(missing),
-                  hint="устройство — сегмент из плана: приведите конверсию A и B отдельно для mobile и desktop с одним знаком после запятой.")
+@check.criterion("Июнь")
+def stop():
+    known = json.loads((KIT / "checks/expected/ab-decision.json").read_text(encoding="utf-8"))
+    decision = "claude-code-kit/ab-test:" + value("июнь решение")
+    ok = (state["stats"]["june"][-1] < .001
+          and hashlib.sha256(decision.encode()).hexdigest() == known["decision_sha256"])
+    return Result(ok, pass_="Решение по июню соответствует правилу до чтения результата",
+                  fail="Июнь. Сверьте решение с разделом о проверках до чтения результата",
+                  hint="Не выбирайте вариант по конверсии при нарушении условий опыта.")
 
 
-@check.criterion("Динамика по дням")
-def _novelty():
-    pairs = [
-        (("period", "d1-2"), "B", ("period", "d3-14"), "B"),
-        (("week", "w1"), "B", ("week", "w2"), "B"),
-        (("period", "d3-14"), "A", ("period", "d3-14"), "B"),
-    ]
-    ok = any(mentioned(rate(k1, v1)) and mentioned(rate(k2, v2)) for k1, v1, k2, v2 in pairs)
-    return Result(ok,
-                  pass_="Динамика по дням в решении есть",
-                  fail="В решении не видно, как конверсия менялась по дням теста",
-                  hint="сравните первые два дня с остальными двенадцатью или первую неделю со второй.")
+@check.criterion("Что проверить")
+def diagnosis():
+    detail = value("запрос")
+    ok = (len(detail.split()) >= 7 and re.search(r"журнал|лог(?:и|ах|и?рован)|запис|выгруз", detail)
+          and re.search(r"назнач|распредел|вариант|показ|групп", detail)
+          and re.search(r"визит|счетчик|событи|учет|регистрац", detail))
+    return Result(bool(ok), pass_="В записи обозначены две стороны сверки. Её смысл оцените с коллегой",
+                  fail="Неясно, какие данные запросить до нового запуска",
+                  hint="Напишите, где регистрируют назначение и откуда взять фактические визиты.")
 
 
-@check.criterion("Числа сходятся с пересчётом")
-def _numbers():
-    allowed = state["allowed"]
-    bad = [tok + "%" for tok in state["pcts"] if not matches(tok, allowed)]
-    bad += [tok + " п.п." for tok in state["pps"] if not matches(tok, allowed)]
-    total = len(state["pcts"]) + len(state["pps"])
-    return Result(total > 0 and not bad,
-                  pass_=f"Все проценты в решении найдены в пересчёте ({total})",
-                  fail="В решении нет процентов" if total == 0
-                  else "Проценты, которых нет в пересчёте: " + ", ".join(dict.fromkeys(bad)),
-                  hint="попросите Claude показать, из какой строки вывода скрипта взято каждое число, и исправить или убрать остальные.")
+def interval():
+    expected = july_interval(state["counts"])
+    return Result(matches("июль эффект", expected, .00501),
+                  pass_="Разность долей и границы интервала пересчитаны",
+                  fail="Проверьте эффект и приближённый интервал за июль",
+                  hint="В пунктах укажите B минус A, нижнюю и верхнюю границы. Не округляйте исходные доли.")
 
 
-@check.criterion("Решение совпало с эталоном")
-def _expected():
-    expected = json.loads((KIT / "checks" / "expected" / "ab-decision.json").read_text(encoding="utf-8"))
-    value = state.get("decision")
-    ok = value is not None and hashlib.sha256((SALT + value).encode("utf-8")).hexdigest() == expected["decision_sha256"]
-    return Result(ok,
-                  pass_="Решение совпало с эталоном",
-                  fail="Решение не совпало с эталоном",
-                  hint="перечитайте в ab-plan.md раздел «Проверки до чтения результата» и сверьте с ним первый довод.")
+def decision():
+    _, lo, hi = july_interval(state["counts"])
+    want = "внедрить b" if lo >= 2 else "оставить a" if hi < 2 else "данных недостаточно"
+    answer = value("июль решение")
+    return Result(answer == want, pass_="Июльское решение следует из порога пользы и границ интервала",
+                  fail="Сверьте решение с июльским планом", hint="Объясните, какие эффекты ещё совместимы с данными.")
+
+
+if not JUNE:
+    check.criterion("Эффект в июле")(interval)
+    check.criterion("Июль")(decision)
 
 
 if __name__ == "__main__":

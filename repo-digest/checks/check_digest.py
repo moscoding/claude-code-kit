@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Проверка практики «Ежедневный дайджест репозитория» (модуль 14).
+"""Проверка практики «Ежедневный дайджест репозитория» (модуль 15).
 
 Запуск из папки digest-work:
     python3 ../claude-code-kit/repo-digest/checks/check_digest.py
 
 Только читает: git log/status/rev-parse, файлы digest-work и
-~/.claude/scheduled-tasks/repo-digest/SKILL.md. Эталонные числа — в checks/expected/digest.json.
+digest/verification.md. Не читает личные настройки и историю Desktop.
 """
 import json
+from datetime import datetime
 import pathlib
 import re
 import subprocess
@@ -22,7 +23,7 @@ ROOT = pathlib.Path.cwd()
 DIGEST = ROOT / "digest" / "2026-05-14.md"
 RUN = ROOT / "digest" / "run.json"
 PROMPT = ROOT / "digest-prompt.md"
-TASK = pathlib.Path.home() / ".claude" / "scheduled-tasks" / "repo-digest" / "SKILL.md"
+VERIFY = ROOT / "digest" / "verification.md"
 SINCE = "--since=2026-05-14T00:00:00+03:00"
 UNTIL = "--until=2026-05-14T23:59:59+03:00"
 BOT = "dependabot[bot]"
@@ -67,7 +68,8 @@ def total(lines):
 
 def load_run():
     try:
-        return json.loads(RUN.read_text(encoding="utf-8"))
+        data = json.loads(RUN.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
 
@@ -107,12 +109,13 @@ def _():
     ok = all(s in text for s in ("digest/2026-05-14.md", "Критерий успеха", "ОСТАНОВКА"))
     return Result(ok, pass_="digest-prompt.md с критерием успеха и правилом остановки",
                   fail="Нет digest-prompt.md или в нём нет критерия успеха и правила остановки",
-                  hint="шаг ❸: файл создают из текста урока дословно.")
+                  hint="включите в инструкцию путь, «Критерий успеха» и условие «ОСТАНОВКА».")
 
 
 @check.criterion("разделы")
 def _():
-    ok = bool(STATE["text"]) and list(STATE["sec"].keys())[:4] == SECTIONS
+    headers = re.findall(r"^##[ \t]+(.+?)\s*$", STATE["text"], re.M)
+    ok = headers == SECTIONS and "ОСТАНОВКА" not in STATE["text"]
     return Result(ok, pass_="digest/2026-05-14.md с разделами Коммиты, PR, Бот, Задачи",
                   fail="Нет digest/2026-05-14.md или разделы не те и не в том порядке",
                   hint="формат — в digest-prompt.md: заголовки «## Коммиты», «## PR», «## Бот», «## Задачи».")
@@ -166,16 +169,17 @@ def _():
     ok = isinstance(run, dict) and run.get("type") == "result"
     return Result(ok, pass_="digest/run.json — итог запуска claude -p в JSON",
                   fail="Нет digest/run.json или это не итог запуска с --output-format json",
-                  hint="шаг ❹: вывод запуска перенаправляют в digest/run.json.")
+                  hint="перенаправьте только стандартный вывод запуска в digest/run.json.")
 
 
 @check.criterion("исход")
 def _():
     run = STATE["run"] or {}
-    ok = run.get("subtype") == "success" and run.get("is_error") is False
-    return Result(ok, pass_="Запуск завершился успешно: subtype success, is_error false",
-                  fail=f"Запуск не успешен: subtype {run.get('subtype')!r}",
-                  hint="прочитайте errors и permission_denials в run.json, поправьте инструкцию и запустите снова.")
+    ok = (run.get("subtype") == "success" and run.get("is_error") is False
+          and not run.get("permission_denials") and "ОСТАНОВКА" not in str(run.get("result", "")).upper())
+    return Result(ok, pass_="В JSON есть success и is_error=false. Нет записи об отказе или остановке. Сверьте файл с источниками.",
+                  fail="Запуск не успешен или требует разбора. Сверьте subtype, is_error, permission_denials и result",
+                  hint="не расширяйте права вслепую. Разберите причину отказа и повторите задание с разрешёнными действиями.")
 
 
 @check.criterion("бюджет")
@@ -183,20 +187,58 @@ def _():
     run = STATE["run"] or {}
     turns, cost = run.get("num_turns"), run.get("total_cost_usd")
     stopped = run.get("subtype") in ("error_max_turns", "error_max_budget_usd")  # остановлен лимитом
-    ok = isinstance(turns, int) and turns <= EXPECTED["max_turns"] and isinstance(cost, (int, float)) \
-        and cost <= EXPECTED["max_budget_usd"] and not stopped
+    ok = (type(turns) is int and 1 <= turns <= EXPECTED["max_turns"] and type(cost) in (int, float)
+          and 0 <= cost <= EXPECTED["max_budget_usd"] and not stopped)
     return Result(ok, pass_="Запуск уложился в 12 ходов и 0,50 $ по оценке",
                   fail="Запуск вышел за 12 ходов или 0,50 $, или в run.json нет этих полей",
-                  hint="запускайте ровно командой из шага ❹: с --max-turns 12 и --max-budget-usd 0.50.")
+                  hint="сверьте число ходов и стоимость. Для задания предусмотрены --max-turns 12 и --max-budget-usd 0.50.")
 
 
-@check.criterion("задача Desktop")
-def _():
-    text = TASK.read_text(encoding="utf-8") if TASK.exists() else ""
-    ok = "digest-prompt.md" in text
-    return Result(ok, pass_="Локальная задача repo-digest сохранена и ссылается на digest-prompt.md",
-                  fail="Локальная задача repo-digest не найдена или не ссылается на digest-prompt.md",
-                  hint="шаг ❻: Name — repo-digest, в Instructions — файл digest-prompt.md.")
+def execution_note(text):
+    """Формат свидетельства. Наличие задачи и журнал на устройстве проверяет человек."""
+    fields = {}
+    for line in text.splitlines():
+        key, sep, val = line.partition(":")
+        if not sep:
+            continue
+        label = key.strip().casefold().replace("ё", "е")
+        if label in fields:
+            return False
+        fields[label] = val.strip().casefold().replace("ё", "е")
+    mode = fields.get("источник", "")
+    if mode not in {"run now", "расписание", "учебный журнал"}:
+        return False
+    if mode == "учебный журнал":
+        return (fields.get("пропуск") == "s1" and fields.get("вручную") == "s2"
+                and fields.get("ждет") == "s3" and fields.get("готово") == "s4"
+                and fields.get("изменение") == "7 -> 8" and fields.get("отключено") == "s5")
+    if fields.get("инструкция") != "digest-prompt.md" or fields.get("итог") != "готово":
+        return False
+    try:
+        datetime.strptime(fields.get("время", ""), "%Y-%m-%d %H:%M %z")
+    except ValueError:
+        return False
+    if fields.get("ожидание") not in {"подтвердил", "не было"}:
+        return False
+    if mode == "расписание" and fields.get("ожидание") != "не было":
+        return False
+    if fields.get("после") not in {"manual", "paused", "удалено"}:
+        return False
+    short = fields.get("контроль", "")
+    people = [r for r in STATE["rows"] if not r["merge"] and r["author"] != BOT]
+    return (re.fullmatch(r"[a-f0-9]{7,40}", short) is not None
+            and any(r["full"].startswith(short) for r in people)
+            and short[:7] in STATE["text"] and fields.get("файл") == "digest/2026-05-14.md"
+            and fields.get("до") == "файл отсутствовал")
+
+
+@check.criterion("Свидетельство запуска")
+def _execution():
+    text = VERIFY.read_text(encoding="utf-8") if VERIFY.is_file() else ""
+    ok = execution_note(text)
+    return Result(ok, pass_="Разбор журнала или запись о запуске заполнены. Реальный таймер отдельно проверьте в History",
+                  fail="Нет проверяемой записи в digest/verification.md",
+                  hint="Сверьте поля по README. Если запускали вручную, укажите Run now. Не выдавайте ожидание за готовый файл.")
 
 
 if __name__ == "__main__":

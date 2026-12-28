@@ -194,7 +194,7 @@ def check_scripts(nn):
             ok('SUBTITLE = "Лендинг сервиса еженедельных отчётов · запуск 20 мая"' in
                (work / "scripts/build_status.py").read_text(encoding="utf-8").splitlines(), f"start/{nn}: строка SUBTITLE")
             blockers = page.split("<h2>Блокеры и просрочки</h2>")[1].split("</section>")[0].count("<tr>")
-            ok(blockers == 2, f"start/{nn}: в «Блокерах и просрочках» две задачи (урок «Issues»)")
+            ok(blockers == 2, f"start/{nn}: в «Блокерах и просрочках» две задачи (урок «Как вести очередь задач на GitHub»)")
             ok("Рекламные каналы, 1–3 мая" in page, f"start/{nn}: раздел с графиком каналов на странице")
         for rel in gen:
             if rel in have:
@@ -217,7 +217,7 @@ def check_scripts(nn):
             res = run([sys.executable, "../claude-code-kit/crm-reconcile/checks/check_reconcile.py", "--local"], work, expect_ok=False)
             ok(res.returncode == 0, f"start/{nn}: check_reconcile.py — {res.stdout.strip().splitlines()[-1]}")
         if "scripts/build_status.py" in have:
-            res = run([sys.executable, "../claude-code-kit/channels-report/checks/check_channels.py"], work, expect_ok=False)
+            res = run([sys.executable, "../claude-code-kit/channels-report/checks/check_channels.py", "--local"], work, expect_ok=False)
             print(res.stdout)
             ok(res.returncode == 0, f"start/{nn}: check_channels.py — {res.stdout.strip().splitlines()[-1]}")
             res = run([sys.executable, "../claude-code-kit/ci/checks/check_repo.py"], work, expect_ok=False)

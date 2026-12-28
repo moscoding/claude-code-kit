@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Проверка практики «Командный пакет» (модуль 16).
+"""Проверка практики «Командный пакет» (модуль 17).
 
 Запуск из папки launch-kit:
     python3 ../claude-code-kit/team-pack/checks/check_team.py
@@ -82,7 +82,7 @@ def frontmatter(text):
 @check.before
 def _setup():
     if shutil.which("git") is None:
-        raise Stop("Git не найден. Установите инструменты разработчика: xcode-select --install")
+        raise Stop("Git не найден. Проверьте установку командой git --version.")
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     repo = pathlib.Path(args[0]).expanduser().resolve() if args else pathlib.Path.cwd()
     if not (repo / ".git").exists() or not (repo / "CLAUDE.md").exists():
@@ -96,14 +96,14 @@ def _setup():
 @check.criterion("CLAUDE.md")
 def _claude_md():
     text = read("CLAUDE.md") or ""
-    lines = text.count("\n") + 1
+    lines = len(text.splitlines())
     if lines > 200:
         return Result(False, fail="CLAUDE.md длиннее 200 строк: %d" % lines,
-                      hint="перенесите разовые детали в бриф или хэндоф, длинные процедуры — в скилы.")
+                      hint="перенесите разовые детали в описание задачи, а длинные процедуры в скилы.")
     missing = [w for w in ("python3 -m unittest", "legal-wording") if w not in text]
     if missing:
         return Result(False, fail="В CLAUDE.md не хватает: %s" % ", ".join(missing),
-                      hint="добавьте разделы «Команды» и «Скилы» из шага ❷.")
+                      hint="добавьте команду запуска тестов и описание скила /legal-wording.")
     return Result(True, pass_="CLAUDE.md: команды и скилы на месте, %d строк" % lines)
 
 
@@ -111,7 +111,7 @@ def _claude_md():
 def _local_md():
     if read("CLAUDE.local.md") is None:
         return Result(False, fail="Нет CLAUDE.local.md",
-                      hint="перенесите в него свои личные строки из CLAUDE.md (шаги ❶–❷).")
+                      hint="перенесите в него личное предпочтение из CLAUDE.md.")
     if tracked("CLAUDE.local.md"):
         return Result(False, fail="CLAUDE.local.md лежит в Git",
                       hint="уберите его из индекса: git rm --cached CLAUDE.local.md, и добавьте в .gitignore.")
@@ -125,7 +125,7 @@ def _local_md():
 def _settings():
     raw = read(".claude/settings.json")
     if raw is None:
-        return Result(False, fail="Нет .claude/settings.json", hint="он появился в модуле 13: верните его из Git.")
+        return Result(False, fail="Нет .claude/settings.json", hint="подготовьте общие настройки проекта без ключа model.")
     try:
         shared = json.loads(raw)
     except ValueError as exc:
@@ -137,7 +137,7 @@ def _settings():
     local_raw = read(".claude/settings.local.json")
     if local_raw is None:
         return Result(False, fail="Нет .claude/settings.local.json",
-                      hint="запишите в него свой выбор модели (шаг ❷).")
+                      hint="укажите в нём свою модель в поле model.")
     try:
         local = json.loads(local_raw)
     except ValueError as exc:
@@ -167,7 +167,7 @@ def _worktrees():
 def _skill():
     text = read(SKILL_DIR + "/SKILL.md")
     if text is None:
-        return Result(False, fail="Нет %s/SKILL.md" % SKILL_DIR, hint="соберите скил по шагу ❸.")
+        return Result(False, fail="Нет %s/SKILL.md" % SKILL_DIR, hint="подготовьте инструкцию для проверки памяток по правилам Марины.")
     fields, body = frontmatter(text)
     if fields is None:
         return Result(False, fail="У SKILL.md нет шапки между строками ---",
@@ -180,7 +180,7 @@ def _skill():
                       hint="в description: что делает, когда использовать, чего не делает.")
     if "legal-rules.md" not in body:
         return Result(False, fail="SKILL.md не ссылается на legal-rules.md",
-                      hint="первый шаг скила — прочитать ${CLAUDE_SKILL_DIR}/legal-rules.md.")
+                      hint="попросите скил сначала прочитать ${CLAUDE_SKILL_DIR}/legal-rules.md.")
     kit_rules = (PACK / "practice" / "legal-rules.md").read_bytes()
     rules = ctx["repo"] / SKILL_DIR / "legal-rules.md"
     if not rules.is_file() or rules.read_bytes() != kit_rules:
@@ -193,7 +193,7 @@ def _skill():
 def _checklist():
     text = read("CHECKLIST.md")
     if text is None:
-        return Result(False, fail="Нет CHECKLIST.md", hint="напишите чеклист по шагу ❹.")
+        return Result(False, fail="Нет CHECKLIST.md", hint="напишите от пяти до семи вопросов для проверки памятки.")
     items = [m.group(1) for m in map(ITEM.match, text.splitlines()) if m]
     if not 5 <= len(items) <= 7:
         return Result(False, fail="Пунктов в CHECKLIST.md: %d" % len(items),
@@ -216,7 +216,7 @@ def _committed():
     missing = [p for p in SHARED if not tracked(p)]
     if missing:
         return Result(False, fail="Не закоммичены: %s" % ", ".join(missing),
-                      hint="закоммитьте общие файлы и сделайте git pull после шага ❻.")
+                      hint="сверьте переданные материалы, верните проверенный CSV в основную копию и сохраните общие файлы коммитом.")
     dirty = (git("status", "--porcelain", "--", *SHARED) or "").strip()
     if dirty:
         return Result(False, fail="Есть незакоммиченные правки в общих файлах",
@@ -228,44 +228,83 @@ def _committed():
     if leaks:
         return Result(False, fail="Похоже на секрет в общих файлах: %s" % ", ".join(leaks),
                       hint="ключи не кладут в репозиторий: уберите строку и смените ключ.")
-    return Result(True, pass_="Общие файлы закоммичены, секретов в них нет")
+    return Result(True, pass_="Общие файлы сохранены в Git. Проверка не нашла знакомых признаков секретов в инструкциях и настройках")
+
+
+def parse_verdicts(text):
+    rows = csv.DictReader(io.StringIO(text.lstrip("\ufeff")), strict=True)
+    if [norm(field) for field in (rows.fieldnames or [])] != ["case", "verdict", "quote"]:
+        raise ValueError("Нужен заголовок case,verdict,quote")
+    got, quotes = {}, {}
+    for raw in rows:
+        number = rows.line_num
+        if None in raw or None in raw.values():
+            raise ValueError(f"Строка {number}. Нужны три поля. Цитату с запятой заключите в двойные кавычки")
+        row = {norm(k): v.strip() for k, v in raw.items()}
+        case = row["case"].lower().removesuffix(".md")
+        if case not in MEMOS:
+            raise ValueError(f"Строка {number}. Укажите имя памятки от memo-1 до memo-5")
+        if case in got:
+            raise ValueError(f"В таблице повторяется {case}. Оставьте одну строку на памятку")
+        got[case] = norm(row["verdict"])
+        quotes[case] = row["quote"]
+    missing = [case for case in MEMOS if case not in got]
+    if missing:
+        raise ValueError("Нет решений по памяткам: " + ", ".join(missing))
+    return got, quotes
+
+
+def check_quotes(verdicts, quotes):
+    for case, verdict in verdicts.items():
+        quote = quotes[case]
+        if verdict == "принять" and quote:
+            raise ValueError(f"{case}. Для принятой памятки оставьте поле quote пустым")
+        if verdict == "вернуть":
+            source = read(f"inputs/memos/{case}.md") or ""
+            if not quote or quote not in source:
+                raise ValueError(f"{case}. В quote нужен точный фрагмент нарушения из этой памятки")
 
 
 @check.criterion("Вердикты")
 def _verdicts():
-    copy = "mkdir -p inputs/memos && cp ../claude-code-kit/team-pack/practice/memos/*.md inputs/memos/"
+    copy = "сохраните свою версию и скопируйте пять памяток из team-pack/practice/memos/ в inputs/memos/."
     absent = [m for m in MEMOS if read("inputs/memos/%s.md" % m) is None]
     if absent:
         return Result(False, fail="Нет памяток в inputs/memos/: %s" % ", ".join(absent),
-                      hint="скопируйте их из набора: " + copy)
+                      hint=copy)
     changed = [m for m in MEMOS if (ctx["repo"] / "inputs" / "memos" / ("%s.md" % m)).read_bytes()
                != (PACK / "practice" / "memos" / ("%s.md" % m)).read_bytes()
                and hashlib.sha256((ctx["repo"] / "inputs" / "memos" / ("%s.md" % m)).read_bytes()).hexdigest()
                not in PREVIOUS_MEMOS.get(m, ())]
     if changed:
         return Result(False, fail="Памятки отличаются от набора: %s" % ", ".join(changed),
-                      hint="памятки — входные данные, их не правят. Скопируйте заново: " + copy)
+                      hint=copy)
     text = read("work/legal-verdicts.csv")
     if text is None:
         return Result(False, fail="Нет work/legal-verdicts.csv",
-                      hint="его пишет сессия коллеги в шаге ❻; затем git pull в launch-kit.")
-    got = {}
-    for row in csv.DictReader(io.StringIO(text)):
-        row = {norm(k): v for k, v in row.items() if k}
-        m = re.search(r"(\d)", row.get("case") or "")
-        if m:
-            got["memo-" + m.group(1)] = norm(row.get("verdict"))
+                      hint="перенесите проверенный CSV из второй копии в папку work/ основной копии.")
+    try:
+        got, quotes = parse_verdicts(text)
+    except csv.Error:
+        return Result(False, fail="Не удалось разобрать CSV", hint="проверьте разделители и двойные кавычки.")
+    except ValueError as exc:
+        return Result(False, fail=str(exc), hint="проверьте work/legal-verdicts.csv.")
     exp = ctx["expected"]
     wrong = []
     for m in MEMOS:
         h = hashlib.sha256(("%s:%s:%s" % (exp["salt"], m, got.get(m, ""))).encode("utf-8")).hexdigest()
         if h != exp["verdicts"][m]:
             wrong.append(m)
+    if not wrong:
+        try:
+            check_quotes(got, quotes)
+        except ValueError as exc:
+            return Result(False, fail=str(exc), hint="сопоставьте текст нарушения с правилом Марины.")
     n = len(MEMOS) - len(wrong)
-    return Result(not wrong, pass_="Вердикты коллеги совпали с эталоном: %d из %d" % (n, len(MEMOS)),
+    return Result(not wrong, pass_="Вердикты совпали: %d из %d. Цитаты найдены в памятках. Проверьте их смысл" % (n, len(MEMOS)),
                   fail="Вердикты совпали с эталоном: %d из %d. Расходятся: %s" % (n, len(MEMOS), ", ".join(wrong)),
                   hint="сверьте эти памятки с legal-rules.md и найдите шаг скила или пункт чеклиста, "
-                       "который дал неверный вердикт. Поправьте его, запушьте и повторите шаг ❻.")
+                       "который дал неверный вердикт. Исправьте его, сохраните новую версию и повторите проверку во второй копии.")
 
 
 if __name__ == "__main__":

@@ -114,7 +114,7 @@ def load_kit():
         parser.feed(src.joinpath("reportflow-blog.html").read_text(encoding="utf-8"))
         texts["reportflow-blog.html"] = {k: " ".join(v) for k, v in parser.parts.items()}
     except (OSError, ValueError, KeyError):
-        raise Stop("Набор повреждён: обновите его командой git -C ../claude-code-kit pull")
+        raise Stop("Не удалось прочитать данные проверки. Сохраните свою работу и сверьте набор со свежей копией по инструкции из README.md.")
     state["expected"] = expected
     state["texts"] = texts
 
@@ -122,7 +122,7 @@ def load_kit():
 def read_table():
     path = ROOT / TABLE
     if not path.exists():
-        return [f"Файла {TABLE.as_posix()} нет: шаг ❷ практики."]
+        return [f"Не найден {TABLE.as_posix()}. Подготовьте таблицу проверки десяти утверждений."]
     try:
         text = path.read_bytes().decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -325,7 +325,7 @@ def _():
     name = "Исправленный текст не содержит неподтверждённого"
     path = ROOT / COPY
     if not path.exists():
-        return Result(False, fail=name, hint="Файла нет: шаг ❺ практики.")
+        return Result(False, fail=name, hint="Подготовьте outputs/first-screen-copy.md с текстом первого экрана и разделом «Убрано».")
     text = path.read_bytes().decode("utf-8-sig", errors="replace").replace(" ", " ")
     m = re.search(r"^\s*(#+\s*)?Убрано", text, re.M)
     if not m:

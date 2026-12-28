@@ -148,7 +148,7 @@ def _():
         state["rules"] = json.loads((KIT / "checks" / "expected" / "contract.json").read_text(encoding="utf-8"))
         state["source"] = Docx(KIT / "inputs" / "contract.docx")
     except (OSError, ValueError, KeyError, zipfile.BadZipFile, ET.ParseError):
-        raise Stop("Набор повреждён: обновите его командой git -C ../claude-code-kit pull")
+        raise Stop("Не удалось прочитать данные проверки. Сохраните свою работу и сверьте набор со свежей копией по инструкции из README.md.")
     path = ROOT / RESULT
     state["doc"], state["doc_error"] = None, None
     if not path.exists():
@@ -314,7 +314,7 @@ MEMO_LINE = "Памятка на месте и называет все шест�
 def _():
     path = ROOT / MEMO
     if not path.exists():
-        return Result(False, fail=MEMO_LINE, hint="Памятки нет: шаг ❺ практики.")
+        return Result(False, fail=MEMO_LINE, hint="Добавьте outputs/contract-memo.md. Укажите номера всех шести пунктов и объясните изменения.")
     text = path.read_bytes().decode("utf-8", errors="replace")
     missing = [c for c in MEMO_CLAUSES
                if not re.search(r"(?<![\d.])" + re.escape(c) + r"(?!\d)", text)]
